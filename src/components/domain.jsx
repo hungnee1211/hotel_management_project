@@ -1,5 +1,6 @@
 import { Download } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import QRCode from 'qrcode';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/index.js';
 import { useAuth } from '../context/auth.jsx';
 import { useAction, useForm, useOne } from '../hooks/index.js';
@@ -37,24 +38,94 @@ export function PaymentDialog({ open, onClose, accountId, bookingId, outstanding
   const f = useForm({ amount: '', method: 'CASH', note: '' });
   const key = useMemo(() => (open ? uuid() : null), [open]);
   const [result, setResult] = useState(null);
+  const [live, setLive] = useState(null);
+  const [qr, setQr] = useState(null);
   const [localError, setLocalError] = useState(null);
-  useEffect(() => { if (open) { f.reset({ amount: outstandingMinor > 0 ? fromMinor(outstandingMinor, currency) : '', method: 'CASH', note: '' }); setResult(null); setLocalError(null); } // eslint-disable-next-line react-hooks/exhaustive-deps
+  const doneRef = useRef(false);
+
+  useEffect(() => {
+    if (open) {
+      f.reset({ amount: outstandingMinor > 0 ? fromMinor(outstandingMinor, currency) : '', method: 'CASH', note: '' });
+      setResult(null); setLive(null); setQr(null); setLocalError(null); doneRef.current = false;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
   const rec = useAction(api.payments.record, { invalidate: ['bookings', 'invoices', 'payments', 'billing', 'dashboard'], success: 'Đã ghi nhận thanh toán' });
   const onl = useAction(api.payments.online, { invalidate: ['payments'], silent: true });
+
   const submit = async () => {
     const amountMinor = toMinor(f.values.amount, currency);
     if (!amountMinor) return setLocalError('Số tiền không hợp lệ');
     setLocalError(null);
-    const res = online ? await onl.run({ bookingId, amountMinor, idempotencyKey: key }) : await rec.run({ accountId, amountMinor, method: f.values.method, idempotencyKey: key, ...(f.values.note && { note: f.values.note }) });
+    const res = online
+      ? await onl.run({ bookingId, amountMinor, idempotencyKey: key })
+      : await rec.run({ accountId, amountMinor, method: f.values.method, idempotencyKey: key, ...(f.values.note && { note: f.values.note }) });
     if (!res) return;
-    if (online) setResult(res.data); else { onDone?.(res.data); onClose(); }
+    if (online) { setResult(res.data); setLive(res.data); }
+    else { onDone?.(res.data); onClose(); }
   };
+
+  // Encode the VNPay checkout URL as a QR image.
+  useEffect(() => {
+    let active = true;
+    if (open && result?.checkoutUrl) {
+      QRCode.toDataURL(result.checkoutUrl, { width: 200, margin: 1 })
+        .then((u) => { if (active) setQr(u); })
+        .catch(() => {});
+    }
+    return () => { active = false; };
+  }, [open, result?.checkoutUrl]);
+
+  // Poll the payment until the gateway confirms (SUCCEEDED) or it fails.
+  useEffect(() => {
+    if (!open || !online || !result?.id) return undefined;
+    let cancelled = false;
+    let timer = null;
+    const tick = async () => {
+      try {
+        const r = await api.payments.get(result.id);
+        if (cancelled || !r?.data) return;
+        const p = r.data;
+        setLive(p);
+        if (p.status === 'SUCCEEDED') {
+          if (!doneRef.current) { doneRef.current = true; onDone?.(p); }
+          if (timer) clearInterval(timer);
+        } else if (p.status === 'FAILED' || p.status === 'CANCELLED') {
+          if (timer) clearInterval(timer);
+        }
+      } catch { /* ignore transient polling errors */ }
+    };
+    tick();
+    timer = setInterval(tick, 3000);
+    return () => { cancelled = true; if (timer) clearInterval(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, online, result?.id]);
+
   const err = online ? onl.error : rec.error;
+  const status = live?.status ?? result?.status;
+  const paid = status === 'SUCCEEDED';
+  const failed = status === 'FAILED' || status === 'CANCELLED';
+
   return (
-    <Modal open={open} onClose={onClose} title={online ? 'Thanh toán trực tuyến' : 'Ghi nhận thanh toán'} size="sm" footer={result ? <Button onClick={() => { onDone?.(result); onClose(); }}>Đóng</Button> : <><Button variant="secondary" onClick={onClose}>Hủy</Button><Button loading={rec.loading || onl.loading} onClick={submit}>{online ? 'Tạo thanh toán' : 'Ghi nhận'}</Button></>}>
+    <Modal open={open} onClose={onClose} title={online ? 'Thanh toán trực tuyến' : 'Ghi nhận thanh toán'} size="sm" footer={result ? <Button onClick={() => { onDone?.(live ?? result); onClose(); }}>Đóng</Button> : <><Button variant="secondary" onClick={onClose}>Hủy</Button><Button loading={rec.loading || onl.loading} onClick={submit}>{online ? 'Tạo thanh toán' : 'Ghi nhận'}</Button></>}>
       {result ? (
-        <div className="space-y-3"><Alert tone="success">Đã tạo yêu cầu thanh toán. Số dư chỉ thay đổi khi cổng thanh toán xác nhận.</Alert><KeyValue cols={1} items={[['Mã giao dịch', result.transactionReference], ['Số tiền', money(result.amountMinor, currency)], ['Trạng thái', <StatusBadge key="s" status={result.status} />], ['Liên kết thanh toán', <a key="u" href={result.checkoutUrl} target="_blank" rel="noreferrer" className="link break-all font-mono text-xs">{result.checkoutUrl}</a>]]} /></div>
+        <div className="space-y-4">
+          {paid
+            ? <Alert tone="success">Thanh toán đã thành công. Số dư đã được cập nhật.</Alert>
+            : failed
+              ? <Alert tone="danger">Thanh toán thất bại hoặc đã hủy. Vui lòng thử lại.</Alert>
+              : <Alert tone="info">Đang chờ thanh toán... Quét mã QR hoặc mở liên kết bên dưới. Hệ thống sẽ tự cập nhật khi có kết quả.</Alert>}
+          <KeyValue cols={1} items={[['Mã giao dịch', result.transactionReference], ['Số tiền', money(result.amountMinor, currency)], ['Trạng thái', <StatusBadge key="s" status={status} />]]} />
+          {result.checkoutUrl && (
+            <div className="flex flex-col items-center gap-2">
+              {qr
+                ? <img src={qr} alt="Mã QR thanh toán" className="h-44 w-44 rounded border border-line" />
+                : <div className="h-44 w-44 animate-pulse rounded bg-muted/10" />}
+              <a href={result.checkoutUrl} target="_blank" rel="noreferrer" className="link break-all font-mono text-xs">Mở trang thanh toán</a>
+            </div>
+          )}
+        </div>
       ) : (
         <div className="space-y-4">
           {(localError || err) && <Alert tone="danger">{localError ?? (err.code === 'OVERPAYMENT' ? `Số tiền vượt quá số còn phải trả. ${err.message}` : err.message)}</Alert>}

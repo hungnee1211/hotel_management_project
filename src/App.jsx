@@ -7,6 +7,7 @@ import ForgotPassword from './pages/auth/ForgotPassword.jsx';
 import Login from './pages/auth/Login.jsx';
 import Register from './pages/auth/Register.jsx';
 import VerifyOtp from './pages/auth/VerifyOtp.jsx';
+import PaymentCheckout from './pages/PaymentCheckout.jsx';
 import NotFound from './pages/NotFound.jsx';
 import { ROUTES } from './routes.jsx';
 
@@ -20,6 +21,7 @@ export default function App() {
         <Route path="/forgot-password" element={<ForgotPassword />} />
       </Route>
       <Route element={<RequireAuth />}>
+        <Route path="/checkout/:id" element={<Suspense fallback={<Loading />}><PaymentCheckout /></Suspense>} />
         <Route element={<AppLayout />}>
           {ROUTES.map(({ path, Page, rule, props }) => (
             <Route key={path} path={path} element={<Can rule={rule}><Suspense fallback={<Loading />}><Page {...props} /></Suspense></Can>} />
